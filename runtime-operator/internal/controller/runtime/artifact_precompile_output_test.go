@@ -208,7 +208,7 @@ func TestReconcile_ClosedNatsConnWaitsForJobComplete(t *testing.T) {
 
 func TestPrecompiledArtifactWatcher_SendsEventForPut(t *testing.T) {
 	f := newPrecompileFixture(t, time.Now())
-	other := &runtimev1alpha1.Artifact{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: metav1.NamespaceDefault}}
+	other := &runtimev1alpha1.Artifact{ObjectMeta: metav1.ObjectMeta{Name: "unrelated-artifact", Namespace: metav1.NamespaceDefault}}
 	if err := f.r.Create(context.Background(), other); err != nil {
 		t.Fatalf("create: %v", err)
 	}
