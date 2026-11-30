@@ -299,3 +299,110 @@ func TestReconcileScale_RollingUpdate_CurrentAvailable_DeletesPrev(t *testing.T)
 		t.Fatalf("expected previous ReplicaSet to be deleted (NotFound), got err=%v obj=%+v", getErr, got)
 	}
 }
+
+const (
+	previousRS = "rs-previous"
+	currentRS  = "rs-current"
+)
+
+func deploymentWithTemplateChange(current, previous string) *runtimev1alpha1.WorkloadDeployment {
+	wd := readyDeployment(previous)
+	wd.UID = "wd-uid" // SetControllerReference needs the owner's UID
+	wd.Status.CurrentReplicaSet = &corev1.LocalObjectReference{Name: current}
+	wd.Status.SetConditions(
+		condition.ReadyCondition(runtimev1alpha1.WorkloadDeploymentConditionArtifact),
+		condition.ErrorCondition(runtimev1alpha1.WorkloadDeploymentConditionSync, "Reconcile", errors.New("template changed")),
+	)
+	return wd
+}
+
+func runReconcileDeploy(t *testing.T, r *WorkloadDeploymentReconciler, wd *runtimev1alpha1.WorkloadDeployment) (newReplicaSet string) {
+	t.Helper()
+	if err := r.reconcileDeploy(context.Background(), wd); !errors.Is(err, condition.ErrSkipReconciliation()) {
+		t.Fatalf("reconcileDeploy: %v", err)
+	}
+	return wd.Status.CurrentReplicaSet.Name
+}
+
+func TestReconcileDeploy_PreviousIsTheServingReplicaSet(t *testing.T) {
+	tests := []struct {
+		name         string
+		previousSlot string
+		replicaSets  []client.Object
+		want         string
+	}{
+		{"current still starting: previous keeps serving", previousRS,
+			[]client.Object{availableReplicaSet(previousRS), unavailableReplicaSet(currentRS)}, previousRS},
+		{"current Ready: current is serving", previousRS,
+			[]client.Object{availableReplicaSet(previousRS), availableReplicaSet(currentRS)}, currentRS},
+		{"current gone: previous keeps serving", previousRS,
+			[]client.Object{availableReplicaSet(previousRS)}, previousRS},
+		{"no previous: current is all there is", "",
+			[]client.Object{unavailableReplicaSet(currentRS)}, currentRS},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wd := deploymentWithTemplateChange(currentRS, tt.previousSlot)
+			r := newScaleReconciler(t, append(tt.replicaSets, wd)...)
+
+			runReconcileDeploy(t, r, wd)
+
+			if got := wd.Status.PreviousReplicaSet; got == nil || got.Name != tt.want {
+				t.Fatalf("previous = %+v, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReconcileDeploy_SameChangeTwice_SameReplicaSet(t *testing.T) {
+	wd := deploymentWithTemplateChange(currentRS, previousRS)
+	r := newScaleReconciler(t, wd, availableReplicaSet(previousRS), unavailableReplicaSet(currentRS))
+
+	first := runReconcileDeploy(t, r, wd.DeepCopy())
+	second := runReconcileDeploy(t, r, wd.DeepCopy())
+
+	if first != second {
+		t.Fatalf("one change created %q and %q", first, second)
+	}
+}
+
+func TestReconcileDeploy_NextChange_NewReplicaSet(t *testing.T) {
+	wd := deploymentWithTemplateChange(currentRS, "")
+	r := newScaleReconciler(t, wd, availableReplicaSet(currentRS))
+
+	first := runReconcileDeploy(t, r, wd.DeepCopy())
+	next := wd.DeepCopy()
+	next.Generation++
+
+	if runReconcileDeploy(t, r, next) == first {
+		t.Fatalf("the next change reused %q", first)
+	}
+}
+
+func TestReconcileDeploy_NewArtifact_NewReplicaSet(t *testing.T) {
+	wd := deploymentWithTemplateChange(currentRS, "")
+	r := newScaleReconciler(t, wd, availableReplicaSet(currentRS))
+
+	first := runReconcileDeploy(t, r, wd.DeepCopy())
+	newArtifact := wd.DeepCopy()
+	newArtifact.Spec.Template.Spec.Components = []runtimev1alpha1.WorkloadComponent{{Name: "http", Image: "example.com/http:2"}}
+
+	if runReconcileDeploy(t, r, newArtifact) == first {
+		t.Fatalf("a new template in the same generation reused %q", first)
+	}
+}
+
+func TestReconcileDeploy_ChangeAlreadyCurrent_ChangesNothing(t *testing.T) {
+	wd := deploymentWithTemplateChange(currentRS, previousRS)
+	thisChange := runReconcileDeploy(t, newScaleReconciler(t, wd.DeepCopy()), wd.DeepCopy())
+
+	deployed := deploymentWithTemplateChange(thisChange, previousRS)
+	r := newScaleReconciler(t, deployed, availableReplicaSet(previousRS), availableReplicaSet(thisChange))
+
+	if err := r.reconcileDeploy(context.Background(), deployed); err != nil {
+		t.Fatalf("expected nothing to do, got %v", err)
+	}
+	if got := deployed.Status.PreviousReplicaSet.Name; got != previousRS {
+		t.Fatalf("previous = %q, want %q", got, previousRS)
+	}
+}

@@ -4,13 +4,16 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -147,7 +150,10 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 		replicaSetTemplate.Template.Spec.Kubernetes = deployment.Spec.Kubernetes.DeepCopy()
 	}
 
-	replicaSetName := fmt.Sprintf("%s-%s", deployment.Name, randHash())
+	replicaSetName := fmt.Sprintf("%s-%s", deployment.Name, changeHash(deployment.Generation, replicaSetTemplate.Template.Hash()))
+	if isCurrent(deployment, replicaSetName) {
+		return nil
+	}
 
 	// Copy the deployment's labels and stamp the managed selector label so the
 	// /scale subresource's selector actually matches this deployment's
@@ -170,19 +176,60 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	if err := controllerutil.SetControllerReference(deployment, newReplicaSet, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, newReplicaSet); err != nil {
+	serving, err := r.servingReplicaSet(ctx, deployment)
+	if err != nil {
+		return err
+	}
+
+	if err := r.Create(ctx, newReplicaSet); client.IgnoreAlreadyExists(err) != nil {
 		return err
 	}
 
 	if deployment.Spec.DeployPolicy != runtimev1alpha1.WorkloadDeployPolicyRecreate {
-		// the default policy is rolling
-		deployment.Status.PreviousReplicaSet = deployment.Status.CurrentReplicaSet
+		deployment.Status.PreviousReplicaSet = serving
 	}
 	deployment.Status.CurrentReplicaSet = &corev1.LocalObjectReference{Name: newReplicaSet.GetName()}
 
 	// Skip remaining reconciliation steps & update API Server because we touched a '.Status' field
 	condition.ForceStatusUpdate(ctx)
 	return condition.ErrSkipReconciliation()
+}
+
+func changeHash(generation int64, templateHash string) string {
+	h := fnv.New32a()
+	_, _ = fmt.Fprintf(h, "%d/%s", generation, templateHash)
+	return utilrand.SafeEncodeString(fmt.Sprint(h.Sum32()))
+}
+
+func isCurrent(deployment *runtimev1alpha1.WorkloadDeployment, replicaSetName string) bool {
+	current := deployment.Status.CurrentReplicaSet
+	return current != nil && current.Name == replicaSetName
+}
+
+func (r *WorkloadDeploymentReconciler) servingReplicaSet(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment) (*corev1.LocalObjectReference, error) {
+	if deployment.Status.PreviousReplicaSet == nil {
+		return deployment.Status.CurrentReplicaSet, nil
+	}
+	current, err := r.replicaSetOrEmpty(ctx, deployment.Namespace, deployment.Status.CurrentReplicaSet)
+	if err != nil {
+		return nil, err
+	}
+	if current.Status.IsAvailable() {
+		return deployment.Status.CurrentReplicaSet, nil
+	}
+	return deployment.Status.PreviousReplicaSet, nil
+}
+
+func (r *WorkloadDeploymentReconciler) replicaSetOrEmpty(ctx context.Context, namespace string, ref *corev1.LocalObjectReference) (*runtimev1alpha1.WorkloadReplicaSet, error) {
+	rs := &runtimev1alpha1.WorkloadReplicaSet{}
+	if ref == nil {
+		return rs, nil
+	}
+	err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, rs)
+	if apierrors.IsNotFound(err) {
+		return &runtimev1alpha1.WorkloadReplicaSet{}, nil
+	}
+	return rs, err
 }
 
 func (r *WorkloadDeploymentReconciler) reconcileScale(ctx context.Context, deployment *runtimev1alpha1.WorkloadDeployment) error {
