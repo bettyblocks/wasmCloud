@@ -61,6 +61,14 @@ func (r *PrecompileReconciler) jobSucceeded(ctx context.Context, a *runtimev1alp
 	return jobComplete(job) || r.precompiledArtifactStoredSince(ctx, a, job.CreationTimestamp.Time)
 }
 
+func openObjectStore(nc *nats.Conn, bucket string) (nats.ObjectStore, error) {
+	js, err := nc.JetStream(nats.MaxWait(natsRequestTimeout))
+	if err != nil {
+		return nil, err
+	}
+	return js.ObjectStore(bucket)
+}
+
 func (r *PrecompileReconciler) precompiledArtifactStoredSince(ctx context.Context, a *runtimev1alpha1.Artifact, since time.Time) bool {
 	if r.NatsConn == nil {
 		return false
@@ -69,11 +77,7 @@ func (r *PrecompileReconciler) precompiledArtifactStoredSince(ctx context.Contex
 	if !ok {
 		return false
 	}
-	js, err := r.NatsConn.JetStream(nats.MaxWait(natsRequestTimeout))
-	if err != nil {
-		return false
-	}
-	store, err := js.ObjectStore(bucket)
+	store, err := openObjectStore(r.NatsConn, bucket)
 	if err != nil {
 		return false
 	}
@@ -111,11 +115,7 @@ func (w *precompiledArtifactWatcher) runWatch(ctx context.Context) {
 }
 
 func (w *precompiledArtifactWatcher) streamPrecompiledArtifacts(ctx context.Context) error {
-	js, err := w.NatsConn.JetStream(nats.MaxWait(natsRequestTimeout))
-	if err != nil {
-		return err
-	}
-	store, err := js.ObjectStore(w.Bucket)
+	store, err := openObjectStore(w.NatsConn, w.Bucket)
 	if err != nil {
 		return err
 	}
