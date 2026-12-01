@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,17 +26,20 @@ const testHostID = "host-1"
 // test can detect a workload left running after its Workload is gone.
 // holdStart keeps a start in flight, as a real start is while fetching components.
 type fakeHost struct {
-	mu       sync.Mutex
-	running  map[string]bool
-	received map[string]chan struct{}
-	gates    map[string]chan struct{}
+	mu         sync.Mutex
+	running    map[string]bool
+	received   map[string]chan struct{}
+	gates      map[string]chan struct{}
+	imageGates map[string]chan struct{}
+	started    []string
 }
 
 func newFakeHost() *fakeHost {
 	return &fakeHost{
-		running:  map[string]bool{},
-		received: map[string]chan struct{}{},
-		gates:    map[string]chan struct{}{},
+		running:    map[string]bool{},
+		received:   map[string]chan struct{}{},
+		gates:      map[string]chan struct{}{},
+		imageGates: map[string]chan struct{}{},
 	}
 }
 
@@ -46,6 +50,35 @@ func (h *fakeHost) holdStart(name string) (received <-chan struct{}, release fun
 	recv, gate := make(chan struct{}), make(chan struct{})
 	h.received[name], h.gates[name] = recv, gate
 	return recv, sync.OnceFunc(func() { close(gate) })
+}
+
+func (h *fakeHost) holdImages(images ...string) (release func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	gate := make(chan struct{})
+	for _, image := range images {
+		h.imageGates[image] = gate
+	}
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+func startImage(req *runtimev2.WorkloadStartRequest) string {
+	if cs := req.GetWorkload().GetWitWorld().GetComponents(); len(cs) > 0 {
+		return cs[0].GetImage()
+	}
+	return ""
+}
+
+func (h *fakeHost) startedWithPrefix(prefix string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var names []string
+	for _, n := range h.started {
+		if strings.HasPrefix(n, prefix) && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 func (h *fakeHost) isRunning(id string) bool {
@@ -69,12 +102,19 @@ func (h *fakeHost) Request(ctx context.Context, msg *wasmbus.Message) (*wasmbus.
 			return nil, err
 		}
 		h.mu.Lock()
-		recv, gate := h.received[req.GetWorkload().GetName()], h.gates[req.GetWorkload().GetName()]
-		delete(h.received, req.GetWorkload().GetName())
-		delete(h.gates, req.GetWorkload().GetName())
+		name := req.GetWorkload().GetName()
+		h.started = append(h.started, name)
+		recv, gate := h.received[name], h.gates[name]
+		delete(h.received, name)
+		delete(h.gates, name)
+		if gate == nil {
+			gate = h.imageGates[startImage(&req)]
+		}
 		h.mu.Unlock()
 		if gate != nil {
-			close(recv)
+			if recv != nil {
+				close(recv)
+			}
 			select {
 			case <-gate:
 			case <-ctx.Done():
