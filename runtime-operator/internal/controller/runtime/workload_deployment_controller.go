@@ -3,8 +3,10 @@ package runtime
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"strings"
 	"time"
 
@@ -13,7 +15,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
-	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -150,7 +151,7 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 		replicaSetTemplate.Template.Spec.Kubernetes = deployment.Spec.Kubernetes.DeepCopy()
 	}
 
-	replicaSetName := fmt.Sprintf("%s-%s", deployment.Name, changeHash(deployment.Generation, replicaSetTemplate.Template.Hash()))
+	replicaSetName := fmt.Sprintf("%s-%s", deployment.Name, changeHash(deployment.Generation, &replicaSetTemplate.Template))
 	if isCurrent(deployment, replicaSetName) {
 		return nil
 	}
@@ -195,10 +196,10 @@ func (r *WorkloadDeploymentReconciler) reconcileDeploy(ctx context.Context, depl
 	return condition.ErrSkipReconciliation()
 }
 
-func changeHash(generation int64, templateHash string) string {
-	h := fnv.New32a()
-	_, _ = fmt.Fprintf(h, "%d/%s", generation, templateHash)
-	return utilrand.SafeEncodeString(fmt.Sprint(h.Sum32()))
+func changeHash(generation int64, template *runtimev1alpha1.WorkloadReplicaTemplate) string {
+	spec, _ := json.Marshal(template.Spec)
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d/%s", generation, spec))
+	return hex.EncodeToString(sum[:])[:10]
 }
 
 func isCurrent(deployment *runtimev1alpha1.WorkloadDeployment, replicaSetName string) bool {
